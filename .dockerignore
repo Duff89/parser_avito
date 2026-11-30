@@ -1,12 +1,35 @@
+# Репозиторий и локальные окружения
+.git
+.github
+.idea
+.vscode
+lib
+avito_env
+venv
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+
+# Секреты и локальная конфигурация
+config.toml
+config_backup.toml
+config.local.toml
 .secret.txt
-result/*
-logs/*
-assets/*
+.env
+.env.*
 cookies.json
 state.json
-venv
-__pycache__
+storage
+
+# Данные и артефакты
+result/*
+logs/*
+tests
+docs/media
+database.db
+*.db
+*.log
 *.bak
 *.bat
-database.db
 december.txt

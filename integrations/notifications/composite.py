@@ -1,5 +1,6 @@
 from loguru import logger
 
+from hide_private_data import mask_sensitive_data
 from models import Item
 from .base import Notifier
 
@@ -13,8 +14,11 @@ class CompositeNotifier(Notifier):
             try:
                 notifier.notify(ad=ad, message=message)
             except Exception as e:
-                logger.exception(
-                    f"Ошибка {e} отправки уведомления через {notifier.__class__.__name__}"
+                # Без traceback: в локалах может быть токен бота
+                logger.error(
+                    f"Ошибка отправки уведомления через "
+                    f"{notifier.__class__.__name__}: "
+                    f"{type(e).__name__}: {mask_sensitive_data(str(e))}"
                 )
 
 

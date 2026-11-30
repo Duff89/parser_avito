@@ -1,6 +1,9 @@
 from pathlib import Path
 from threading import Lock
 from datetime import datetime
+import io
+import os
+import zipfile
 
 from openpyxl import Workbook, load_workbook
 from loguru import logger
@@ -44,13 +47,98 @@ class ExcelStorage(ResultStorage):
         # создаём файл, если его нет
         if not self.file_path.exists():
             self._create_file()
+        else:
+            self._validate_existing_file()
 
-    def _create_file(self) -> None:
+    def _new_workbook(self):
         workbook = Workbook()
         sheet = workbook.active
         sheet.title = "Data"
         sheet.append(self.headers)
-        workbook.save(self.file_path)
+        return workbook
+
+    def _create_file(self) -> None:
+        self._atomic_save(self._new_workbook())
+
+    def _validate_existing_file(self) -> None:
+        """
+        Проверяем, что файл действительно открывается как xlsx.
+
+        Прерванная запись (или файл от старой версии парсера) оставляет
+        «обрезанный» zip, который потом валит каждое сохранение
+        KeyError: "There is no item named '[Content_Types].xml'".
+
+        Читаем через bytes: на Windows открытый openpyxl'ом файл нельзя
+        переименовать, а нам нужно уметь заменить повреждённый файл.
+        """
+        try:
+            data = self.file_path.read_bytes()
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                names = set(archive.namelist())
+                if "[Content_Types].xml" not in names or "xl/workbook.xml" not in names:
+                    raise KeyError(
+                        "There is no item named '[Content_Types].xml' in the archive"
+                    )
+        except Exception as err:
+            self._recover_corrupted_file(err)
+
+    def _load_or_recover(self):
+        try:
+            data = self.file_path.read_bytes()
+            return load_workbook(io.BytesIO(data))
+        except Exception as err:
+            self._recover_corrupted_file(err)
+            return self._new_workbook()
+
+    def _recover_corrupted_file(self, err: Exception) -> None:
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        backup = self.file_path.with_name(
+            f"{self.file_path.stem}.corrupt-{stamp}{self.file_path.suffix}"
+        )
+        backed_up = True
+        try:
+            os.replace(self.file_path, backup)
+        except OSError as rename_err:
+            backed_up = False
+            logger.error(
+                f"Повреждённый файл {self.file_path} не удалось переименовать: {rename_err}"
+            )
+            try:
+                self.file_path.unlink()
+            except OSError:
+                raise RuntimeError(
+                    f"Файл результатов {self.file_path} повреждён и не может быть "
+                    "перезаписан. Закройте его в Excel и запустите парсинг снова."
+                ) from err
+
+        if backed_up:
+            logger.warning(
+                f"Файл результатов {self.file_path.name} повреждён ({err}). "
+                f"Он сохранён как {backup.name}, создаю новый."
+            )
+        else:
+            logger.warning(
+                f"Файл результатов {self.file_path.name} повреждён ({err}) "
+                "и был удалён, создаю новый."
+            )
+        self._create_file()
+
+    def _atomic_save(self, workbook) -> None:
+        """
+        Пишем во временный файл рядом и подменяем основной одной операцией.
+        Иначе прерывание записи (диск, Ctrl+C, kill) оставляет битый xlsx
+        и теряются все ранее сохранённые страницы.
+        """
+        tmp_path = self.file_path.with_name(f".{self.file_path.name}.tmp")
+        try:
+            workbook.save(tmp_path)
+            os.replace(tmp_path, self.file_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     @staticmethod
     def _get_ad_time(ad: Item):
@@ -103,13 +191,37 @@ class ExcelStorage(ResultStorage):
             return "'" + value
         return value
 
+    def _ensure_headers(self, sheet) -> None:
+        """
+        Дописывает в существующий файл колонки, которых в нём ещё нет.
+
+        Например, в 3.2.23 было 14 колонок: без миграции новые строки писали
+        «Параметры» в безымянную 15-ю колонку, а старые оставались с 14.
+        """
+        existing = [cell.value for cell in sheet[1]]
+        if existing[: len(self.headers)] == list(self.headers):
+            return
+
+        added = []
+        for header in self.headers:
+            if header not in existing:
+                existing.append(header)
+                sheet.cell(row=1, column=len(existing), value=header)
+                added.append(header)
+
+        if added:
+            logger.info(
+                f"В файл результатов добавлены новые колонки: {', '.join(added)}"
+            )
+
     def save(self, ads: list[Item]) -> None:
         if not ads:
             return
 
         with self._lock:
-            workbook = load_workbook(self.file_path)
+            workbook = self._load_or_recover()
             sheet = workbook.active
+            self._ensure_headers(sheet)
 
             for ad in ads:
                 images_urls = [
@@ -156,7 +268,7 @@ class ExcelStorage(ResultStorage):
 
                 sheet.append(row)
 
-            workbook.save(self.file_path)
+            self._atomic_save(workbook)
 
 
 

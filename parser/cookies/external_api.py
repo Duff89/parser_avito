@@ -9,10 +9,19 @@ from parser.cookies.base import CookiesProvider
 
 API_URL = "https://spfa.pro/api"
 
+COOKIES_500_HINT = (
+    "❌ Сервис cookies вернул ошибку 500 при покупке cookies.\n"
+    "   Если Вы видите это уже не первый раз — проверьте прокси: скорее всего он "
+    "не работает или намертво заблокирован.\n"
+    "   По возможности смените гео/оборудование."
+)
+
 
 class ExternalApiCookiesProvider(CookiesProvider):
     MAX_STATUS_HISTORY = 20
     SPFA_REQUEST_TIMEOUT = 120
+    # spfa выдаёт cookies под конкретный IP и держит их не дольше 12 часов
+    COOKIE_MAX_AGE = 12 * 60 * 60
 
     def __init__(
         self,
@@ -94,6 +103,11 @@ class ExternalApiCookiesProvider(CookiesProvider):
         if len(self.status_history) > self.MAX_STATUS_HISTORY:
             self.status_history.pop(0)
 
+        # Успешный ответ означает, что cookies рабочие: ожидание разблокировки
+        # больше не актуально, иначе следующие блокировки будут менять IP впустую.
+        if code == 200 and self.unblock_started_at is not None:
+            self.unblock_started_at = None
+
         # сохраняем только если:
         # 1) код изменился относительно последнего
         # 2) код плохой (403 или 429)
@@ -171,6 +185,9 @@ class ExternalApiCookiesProvider(CookiesProvider):
         # ---- Сервер принял задачу ----
         if res.status_code in (200, 202):
             self.unblock_started_at = now
+            # Если сервис сразу вернул рабочие cookies — ждать больше нечего
+            if self._apply_unblock_result(res):
+                self.unblock_started_at = None
             logger.info(f"⏳ Разблокировка запущена | id={self.last_id}")
             time.sleep(self.WAIT_FIRST_FOR_UNBLOCK)
             return
@@ -201,7 +218,11 @@ class ExternalApiCookiesProvider(CookiesProvider):
             return
 
         else:
-            logger.error(f"❌ Неожиданный ответ от сервера | статус={res.status_code} | тело={res.text}")
+            # Тело ответа может содержать cookies — логируем только размер
+            logger.error(
+                f"❌ Неожиданный ответ от сервера | статус={res.status_code} "
+                f"| длина ответа={len(res.text or '')}"
+            )
             return
 
         # ---- Только здесь можно покупать новые ----
@@ -210,6 +231,22 @@ class ExternalApiCookiesProvider(CookiesProvider):
         self._get_new_cookies()
 
     def _get_new_cookies(self) -> dict:
+        # Единая точка контроля бюджета: покупка не чаще purchase_cooldown,
+        # с какого бы пути сюда ни пришли (get(), get_fingerprint(), handle_block()).
+        now = time.time()
+        if (
+            self.last_id
+            and self.last_cookies
+            and self.last_purchase_at
+            and (now - self.last_purchase_at) < self.purchase_cooldown
+        ):
+            left = int(self.purchase_cooldown - (now - self.last_purchase_at))
+            logger.warning(
+                f"⏱ Покупка cookies заблокирована purchase_cooldown "
+                f"(осталось ~{left} сек), используем текущие | id={self.last_id}"
+            )
+            return self.last_cookies
+
         logger.info("🛒 Запрашиваем покупку новых cookies у сервиса")
 
         try:
@@ -231,21 +268,30 @@ class ExternalApiCookiesProvider(CookiesProvider):
         # ---- Обработка HTTP ошибок ----
         if res.status_code == 401:
             logger.error("⛔ Не передан API key при запросе cookies")
-            self._handle_purchase_failure(self.PAUSE_FOR_ERROR)
+            self._handle_purchase_failure(self.PAUSE_FOR_ERROR, rotate_proxy=False)
             res.raise_for_status()
 
         if res.status_code == 403:
             logger.error("⛔ Доступ запрещён: неверный API key или недостаточно средств")
-            self._handle_purchase_failure(self.NOT_BALANCE)
+            self._handle_purchase_failure(self.NOT_BALANCE, rotate_proxy=False)
             res.raise_for_status()
 
         if res.status_code == 503:
             logger.warning("🚧 Сервис cookies временно недоступен (парсер не готов)")
+            self._handle_purchase_failure(self.PAUSE_FOR_ERROR, rotate_proxy=False)
+            res.raise_for_status()
+
+        # 500 чаще всего означает, что spfa не смог отработать через наш прокси
+        if res.status_code == 500:
+            logger.error(COOKIES_500_HINT)
             self._handle_purchase_failure(self.PAUSE_FOR_ERROR)
             res.raise_for_status()
 
         if not res.ok:
-            logger.error(f"❌ Ошибка при покупке cookies | статус={res.status_code} | тело={res.text}")
+            logger.error(
+                f"❌ Ошибка при покупке cookies | статус={res.status_code} "
+                f"| длина ответа={len(res.text or '')}"
+            )
             self._handle_purchase_failure(self.PAUSE_FOR_ERROR)
             res.raise_for_status()
 
@@ -253,12 +299,12 @@ class ExternalApiCookiesProvider(CookiesProvider):
         try:
             payload = res.json()
             if not payload.get("success"):
-                self._handle_purchase_failure()
+                self._handle_purchase_failure(rotate_proxy=False)
                 raise RuntimeError("Сервис cookies вернул success=false")
             data = payload.get("results", {})
         except ValueError:
             logger.error("❌ Сервер вернул некорректный JSON при покупке cookies")
-            self._handle_purchase_failure()
+            self._handle_purchase_failure(rotate_proxy=False)
             raise
 
         self.last_id = data.get("id")
@@ -283,8 +329,12 @@ class ExternalApiCookiesProvider(CookiesProvider):
             or not isinstance(fingerprint_headers, dict)
             or not fingerprint_headers
         ):
-            logger.error(f"❌ Ответ сервера без cookies | данные={data}")
-            self._handle_purchase_failure()
+            # Не логируем data целиком: там могут быть cookies/fingerprint
+            logger.error(
+                f"❌ Ответ сервера без cookies | ключи ответа="
+                f"{sorted(data) if isinstance(data, dict) else type(data).__name__}"
+            )
+            self._handle_purchase_failure(rotate_proxy=False)
             raise RuntimeError("Сервер вернул неполные данные cookies")
 
         self.last_purchase_at = time.time()  # новое: сохраняем дату и время покупки
@@ -297,8 +347,14 @@ class ExternalApiCookiesProvider(CookiesProvider):
         time.sleep(self.WAIT_FOR_NEW)
         return self.last_cookies
 
-    def _handle_purchase_failure(self, pause: int | None = None) -> None:
-        if self.proxy_handler is not None:
+    def _handle_purchase_failure(
+        self,
+        pause: int | None = None,
+        rotate_proxy: bool = True,
+    ) -> None:
+        # Смена IP помогает только при сетевой ошибке. При 401/403 (ключ, баланс)
+        # или кривом ответе сервиса менять IP бессмысленно и вредно.
+        if rotate_proxy and self.proxy_handler is not None:
             try:
                 self.proxy_handler.handle_block()
             except Exception as err:
@@ -309,6 +365,42 @@ class ExternalApiCookiesProvider(CookiesProvider):
         if pause is not None:
             time.sleep(pause)
 
+    def _apply_unblock_result(self, response) -> bool:
+        """Если сервис вернул в ответе на разблокировку новые cookies — применяем."""
+        try:
+            payload = response.json()
+        except ValueError:
+            return False
+        if not isinstance(payload, dict):
+            return False
+
+        data = payload.get("results")
+        if not isinstance(data, dict) or not data:
+            return False
+
+        applied = False
+        cookies = data.get("cookies")
+        if isinstance(cookies, dict) and cookies:
+            self.last_cookies = cookies
+            applied = True
+
+        fingerprint = data.get("fingerprint")
+        if isinstance(fingerprint, dict) and fingerprint:
+            self.fingerprint = fingerprint
+            headers = fingerprint.get("headers")
+            if isinstance(headers, dict) and headers.get("user-agent"):
+                self.user_agent = headers["user-agent"]
+            applied = True
+
+        if data.get("user_agent"):
+            self.user_agent = data["user_agent"]
+            applied = True
+
+        if applied:
+            logger.info("🔓 Разблокировка вернула обновлённые cookies")
+            self._save_to_disk()
+        return applied
+
     def _save_to_disk(self):
         try:
             self.storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -318,6 +410,7 @@ class ExternalApiCookiesProvider(CookiesProvider):
                 "user_agent": self.user_agent,
                 "fingerprint": self.fingerprint,
                 "mobile": self.mobile,
+                "proxy": self.proxy,
                 "saved_at": time.time(),
                 "status_history": self.status_history,
                 "last_purchase_at": self.last_purchase_at,
@@ -329,6 +422,15 @@ class ExternalApiCookiesProvider(CookiesProvider):
             logger.debug("💾 Cookies сохранены на диск")
         except Exception as err:
             logger.warning(f"Не удалось сохранить cookies локально: {err}")
+
+    def _reset_cached_cookies(self) -> None:
+        self.last_id = None
+        self.last_cookies = None
+        self.user_agent = None
+        self.fingerprint = None
+        self.mobile = None
+        self.status_history = []
+        self.last_purchase_at = None
 
     def _load_from_disk(self):
         if not self.storage_path.exists():
@@ -345,10 +447,40 @@ class ExternalApiCookiesProvider(CookiesProvider):
             self.status_history = data.get("status_history", [])
             self.last_purchase_at = data.get("last_purchase_at")
 
-            if self.last_id and self.last_cookies and self.user_agent and self.fingerprint:
-                logger.info("Загружаем сохраненные cookies с диска")
+            if not (
+                self.last_id
+                and self.last_cookies
+                and self.user_agent
+                and self.fingerprint
+            ):
+                logger.warning(
+                    "Cookies файл есть, но нет id, cookies или user_agent в нем"
+                )
+                return
+
+            saved_at = data.get("saved_at")
+            saved_proxy = data.get("proxy")
+            age = time.time() - saved_at if isinstance(saved_at, (int, float)) else None
+
+            if age is None:
+                logger.warning(
+                    "В файле cookies нет времени сохранения — запрашиваем новые"
+                )
+            elif age > self.COOKIE_MAX_AGE:
+                logger.warning(
+                    f"Сохранённые cookies устарели ({int(age / 3600)} ч, "
+                    f"лимит {self.COOKIE_MAX_AGE // 3600} ч) — запрашиваем новые"
+                )
+            elif saved_proxy != self.proxy:
+                logger.warning(
+                    "Сохранённые cookies выданы для другого прокси — запрашиваем новые"
+                )
             else:
-                logger.warning("Cookies файл есть, но нет id, cookies или user_agent в нем")
+                logger.info("Загружаем сохраненные cookies с диска")
+                return
+
+            self._reset_cached_cookies()
 
         except Exception as err:
             logger.warning(f"Не удалось загрузить cookies локально: {err}")
+            self._reset_cached_cookies()

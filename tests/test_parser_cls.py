@@ -1,6 +1,6 @@
 import threading
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from dto import AvitoConfig
 from models import Item, IvaStep, IvaComponent
@@ -30,30 +30,41 @@ def test_add_promotion_to_ads():
     assert ads[2].isPromotion is True
 
 
-def test_stop_event_set_preserves_event_object():
+def test_parse_does_not_set_gui_stop_event_on_one_time_start():
+    """
+    GUI сам закрывает окно после одиночного запуска. Если parser.parse()
+    выставляет общий stop_event, воркер выходит по нему раньше и окно остаётся.
+    """
     stop_event = threading.Event()
     config = AvitoConfig(
-        urls=["https://www.avito.ru/test"],
+        urls=[],
         output_dir=Path("result"),
-        one_time_start=True
+        one_time_start=True,
     )
 
     parser = AvitoParse.__new__(AvitoParse)
     parser.config = config
     parser.stop_event = stop_event
     parser.notifier = MagicMock()
+    parser.good_request_count = 0
+    parser.bad_request_count = 0
+    parser.result_storage = MagicMock()
 
-    assert not stop_event.is_set()
+    with patch("parser_cls.build_result_storage", return_value=MagicMock()):
+        parser.parse()
 
-    # Simulate the one_time_start block in parser.parse()
-    if parser.config.one_time_start:
-        parser.notifier.notify(message="Парсинг Авито завершён. Все ссылки обработаны")
-        if parser.stop_event is not None and hasattr(parser.stop_event, "set"):
-            parser.stop_event.set()
+    parser.notifier.notify.assert_called_once()
+    assert stop_event.is_set() is False
 
-    # Verify stop_event is set and is still a threading.Event (not replaced by bool True)
-    assert isinstance(parser.stop_event, threading.Event)
-    assert parser.stop_event.is_set() is True
+
+def test_clean_null_ads_drops_non_numeric_ids():
+    ad_int = Item(id=101)
+    ad_none = Item(id=None)
+    ad_zero = Item(id=0)
+    ad_dict = Item(id={"id": 7})
+
+    cleaned = AvitoParse._clean_null_ads([ad_int, ad_none, ad_zero, ad_dict])
+    assert [ad.id for ad in cleaned] == [101]
 
 
 def test_clean_null_ads():
@@ -76,3 +87,25 @@ def test_is_viewed_handles_none_price():
 
     assert result is True
     parser.db_handler.record_exists.assert_called_once_with(record_id=555, price=0)
+
+
+def test_html_fallback_sets_seller_name_and_description():
+    parser = AvitoParse.__new__(AvitoParse)
+    parser.stop_event = None
+    parser.good_request_count = 0
+    parser.bad_request_count = 0
+    parser.http = MagicMock()
+    parser.http.fetch_item_data.side_effect = RuntimeError("blocked")
+
+    ad = Item(id=1, urlPath="/item/1", description="анонс")
+    html = (
+        '<div data-marker="seller-info/name">Иван</div>'
+        '<div data-marker="item-description/text">Полное описание</div>'
+    )
+    parser.fetch_data = lambda url: html
+
+    with patch("parser_cls.time.sleep"):
+        parser._enrich_ads([ad], views=False, description=True)
+
+    assert ad.sellerName == "Иван"
+    assert ad.description == "Полное описание"

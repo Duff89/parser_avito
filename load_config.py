@@ -2,6 +2,7 @@ try:
     import tomllib
 except ModuleNotFoundError:
     import tomli as tomllib
+import os
 from dataclasses import fields
 from pathlib import Path
 
@@ -23,5 +24,19 @@ def load_avito_config(path: str = "config.toml") -> AvitoConfig:
 
 
 def save_avito_config(config: dict):
-    with Path("config.toml").open("wb") as f:
-        tomli_w.dump(config, f)
+    """
+    Атомарно сохраняет config.toml: сначала пишем во временный файл рядом,
+    затем подменяем основной. Иначе сбой во время записи оставит битый конфиг.
+    """
+    target = Path("config.toml")
+    tmp_path = target.with_name(f".{target.name}.tmp")
+    try:
+        with tmp_path.open("wb") as f:
+            tomli_w.dump(config, f)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass

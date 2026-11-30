@@ -1,0 +1,49 @@
+# Шаблон конфигурации. Скопируйте в config.toml и заполните своими значениями.
+# Все секреты (proxy_string, cookies_api_key, tg_token, vk_token) оставляйте пустыми
+# в репозитории: config.toml отслеживается git, а релизная сборка падает,
+# если в нём есть непустые секреты. Подробности по ключам — docs/CONFIG.md.
+
+[avito]
+tg_token = ""
+tg_chat_id = []
+vk_token = ""
+vk_user_id = []
+urls = [
+    "https://www.avito.ru/all/gruzoviki_i_spetstehnika/buldozery-ASgBAgICAURU3E0?cd=1",
+]
+count = 1
+keys_word_white_list = []
+keys_word_black_list = []
+seller_black_list = []
+max_price = 999999999
+min_price = 0
+geo = ""
+proxy_string = ""
+proxy_change_url = ""
+pause_general = 1
+pause_between_links = 1
+max_age = 0
+debug_mode = 0
+max_count_of_retry = 5
+ignore_reserv = true
+ignore_promotion = false
+one_time_start = false
+one_file_for_link = false
+output_dir = "result"
+parse_views = false
+parse_description = false
+parse_params = false
+save_xlsx = true
+use_webdriver = false
+use_bypass_api = false
+cookies_api_key = ""
+purchase_cooldown = 600
+use_own_cookies = false
+parse_phone = false
+proxy_notifier = ""
+tg_only_text = false
+retry_delay = 5
+timeout = 20
+block_threshold = 3
+log_retention_days = 5
+log_max_files = 10

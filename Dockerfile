@@ -1,12 +1,16 @@
-FROM python:3.11-slim
+# trixie фиксируем явно: в bookworm пакеты называются без суффикса t64
+FROM python:3.11-slim-trixie
 LABEL org.opencontainers.image.source=https://github.com/Duff89/parser_avito
 
+ENV PYTHONUNBUFFERED=1
+
 RUN apt-get update && apt-get install \
--y --ignore-missing --no-install-recommends --no-install-suggests \
+-y --no-install-recommends --no-install-suggests \
 	libatk-bridge2.0-0t64 \
 	libatk1.0-0t64 \
 	libatspi2.0-0t64 \
 	libcairo2 \
+	libcups2 \
 	libdbus-1-3 \
 	libdrm2 \
 	libgbm1 \
@@ -20,15 +24,15 @@ RUN apt-get update && apt-get install \
 	libxrandr2 \
 	libxkbcommon0 \
 	libasound2 \
-	&& apt-get autopurge \
+	fonts-liberation \
 	&& apt-get clean \
-	&& apt-get distclean
+	&& rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt
 WORKDIR /app
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-RUN python -m playwright install chromium-headless-shell
+RUN python -m playwright install chromium
 
 COPY . /app
 COPY entrypoint.sh /

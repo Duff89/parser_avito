@@ -7,6 +7,12 @@ on:
 
 permissions:
   contents: write
+  # нужно, чтобы после релиза запустить сборку Docker-образа
+  actions: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -33,36 +39,59 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const version = "${{ steps.version.outputs.version }}"
-            const releases = await github.rest.repos.listReleases({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-            });
-            const exists = releases.data.some(r => r.tag_name === `v${version}`);
-            return exists;
+            try {
+              await github.rest.repos.getReleaseByTag({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                tag: `v${version}`,
+              });
+              core.notice(`Release v${version} already exists, skipping build.`);
+              return true;
+            } catch (error) {
+              if (error.status === 404) {
+                return false;
+              }
+              throw error;
+            }
 
-      - name: Skip if release exists
+      # Раньше здесь был `exit 0`, который завершает только сам шаг: сборка и
+      # публикация всё равно выполнялись и падали на существующем теге.
+      # Поэтому остальные шаги пропускаем через if.
+      - name: Release already exists
         if: steps.release_check.outputs.result == 'true'
-        run: |
-          Write-Output "Release for this version already exists, skipping build."
-          exit 0
+        run: Write-Output "Release for this version already exists, skipping build."
 
       - name: Set up Python
+        if: steps.release_check.outputs.result != 'true'
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.11"
+
+      # config.toml попадает в exe и ZIP: живые прокси/токены туда попадать не должны.
+      - name: Check config.toml has no secrets
+        if: steps.release_check.outputs.result != 'true'
+        run: python -m utils.check_secrets config.toml
 
       - name: Install dependencies
+        if: steps.release_check.outputs.result != 'true'
         run: |
           python -m pip install --upgrade pip
           pip install pyinstaller
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
+
+      - name: Run tests
+        if: steps.release_check.outputs.result != 'true'
+        run: python -m pytest -q
 
       - name: Build exe
+        if: steps.release_check.outputs.result != 'true'
         shell: cmd
         run: |
           pyinstaller AvitoParser.py ^
             --name AvitoParser ^
             --onefile ^
+            --noconfirm ^
+            --clean ^
             --noconsole ^
             --icon=assets/logo.ico ^
             --collect-all flet ^
@@ -83,18 +112,22 @@ jobs:
             --add-data "assets;assets"
 
       - name: Create ZIP archive
+        if: steps.release_check.outputs.result != 'true'
         shell: pwsh
         run: |
           $version = "${{ steps.version.outputs.version }}"
           Compress-Archive -Path dist\AvitoParser.exe, config.toml -DestinationPath dist\AvitoParser_$version.zip
 
       - name: Upload artifact
+        if: steps.release_check.outputs.result != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: AvitoParser-${{ steps.version.outputs.version }}
           path: dist/AvitoParser_${{ steps.version.outputs.version }}.zip
+          if-no-files-found: error
 
       - name: Create GitHub Release
+        if: steps.release_check.outputs.result != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
@@ -104,3 +137,17 @@ jobs:
           files: dist/AvitoParser_${{ steps.version.outputs.version }}.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Тег, созданный GITHUB_TOKEN, не порождает push-событие, поэтому
+      # docker.yml (on: push tags) сам не запустится — запускаем вручную.
+      - name: Trigger Docker image build
+        if: steps.release_check.outputs.result != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          gh workflow run docker.yml --ref "v$version"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::warning::Не удалось запустить сборку Docker-образа для v$version — запустите docker.yml вручную"
+          }

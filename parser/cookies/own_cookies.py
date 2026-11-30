@@ -6,6 +6,7 @@ from typing import Optional
 from loguru import logger
 
 from parser.cookies.base import CookiesProvider
+from utils.browser_profile import guess_impersonate
 
 
 class OwnCookiesProvider(CookiesProvider):
@@ -19,6 +20,8 @@ class OwnCookiesProvider(CookiesProvider):
 
         self.last_id: str | None = None  # Может пригодиться для совместимости
         self.last_cookies: dict | None = None
+        self.user_agent: str | None = None
+        self.fingerprint_headers: dict[str, str] = {}
 
         self.unblock_started_at: float | None = None
         self.UNBLOCK_TIMEOUT = 10  # секунд
@@ -44,6 +47,33 @@ class OwnCookiesProvider(CookiesProvider):
         if self.last_cookies:
             return self.last_cookies
         raise Exception("Нет собственных cookies")
+
+    def get_user_agent(self) -> str | None:
+        return self.user_agent
+
+    def get_fingerprint(self) -> dict | None:
+        """
+        Заголовки браузера, из которого были взяты cookies (если сохранены).
+        Помогают клиенту не отличаться от браузера пользователя.
+        """
+        headers = {
+            name: value
+            for name, value in (self.fingerprint_headers or {}).items()
+            if isinstance(name, str)
+            and isinstance(value, str)
+            and name
+            and value
+        }
+        if self.user_agent:
+            headers.setdefault("user-agent", self.user_agent)
+        if not headers:
+            return None
+        # Профиль подбираем по браузеру, из которого взяты cookies,
+        # чтобы TLS и заголовки были от одного браузера
+        return {
+            "headers": headers,
+            "impersonate": guess_impersonate(self.user_agent),
+        }
 
     def update(self, response):
         """Обновляем куки, сохраняя существующие"""
@@ -132,6 +162,11 @@ class OwnCookiesProvider(CookiesProvider):
         try:
             data = json.loads(self.storage_path.read_text(encoding="utf-8"))
             self.last_cookies = data.get("cookies")
+            self.user_agent = data.get("user_agent")
+            raw_headers = data.get("headers")
+            self.fingerprint_headers = (
+                raw_headers if isinstance(raw_headers, dict) else {}
+            )
 
             if self.last_cookies:
                 logger.info(f"📂 Загружены собственные cookies с диска")
@@ -152,6 +187,8 @@ class OwnCookiesProvider(CookiesProvider):
 
             payload = {
                 "cookies": self.last_cookies,
+                "user_agent": self.user_agent,
+                "headers": self.fingerprint_headers,
                 "saved_at": time.time(),
                 "cookie_count": len(self.last_cookies),
             }

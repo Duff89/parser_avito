@@ -9,9 +9,12 @@ else
 endif
 
 IMAGE_NAME = parser_avito:latest
-CONTAINER_NAME = parser_avito_container
+# Должно совпадать с container_name в docker-compose.yml,
+# иначе make logs/stop/shell не находят контейнер, поднятый через compose
+CONTAINER_NAME = avito
+PYTHON ?= python
 
-.PHONY: build run restart stop logs shell clean rebuild
+.PHONY: build run restart stop logs shell clean rebuild test
 
 # 🏗️ Сборка Docker-образа
 build:
@@ -48,3 +51,7 @@ shell:
 clean: stop
 	@docker rmi $(IMAGE_NAME) >$(NULL_OUT) 2>&1 || $(TRUE)
 	@echo Image removed.
+
+# 🧪 Тесты (без Docker)
+test:
+	$(PYTHON) -m pytest -q
