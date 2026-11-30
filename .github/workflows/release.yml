@@ -70,6 +70,8 @@ jobs:
       # config.toml попадает в exe и ZIP: живые прокси/токены туда попадать не должны.
       - name: Check config.toml has no secrets
         if: steps.release_check.outputs.result != 'true'
+        env:
+          PYTHONUTF8: "1"
         run: python -m utils.check_secrets config.toml
 
       - name: Install dependencies
@@ -81,6 +83,8 @@ jobs:
 
       - name: Run tests
         if: steps.release_check.outputs.result != 'true'
+        env:
+          PYTHONUTF8: "1"
         run: python -m pytest -q
 
       - name: Build exe

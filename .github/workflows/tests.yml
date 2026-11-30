@@ -14,6 +14,9 @@ jobs:
   pytest:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
+    env:
+      # чтобы русские сообщения в логах не падали на Windows cp1252
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:

@@ -30,7 +30,24 @@ def find_filled_secrets(config_path: str | Path = "config.toml") -> list[str]:
     return [key for key in SECRET_KEYS if str(section.get(key) or "").strip()]
 
 
+def _force_utf8_console() -> None:
+    """
+    На Windows-раннерах stdout по умолчанию в cp1252/cp866,
+    и вывод русских сообщений падает с UnicodeEncodeError.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8_console()
+
     args = argv if argv is not None else sys.argv[1:]
     path = args[0] if args else "config.toml"
 

@@ -1,3 +1,8 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 from utils.check_secrets import find_filled_secrets, main
 
 
@@ -5,6 +10,39 @@ def _write(tmp_path, text: str):
     path = tmp_path / "config.toml"
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def _run_cli(tmp_path, config_text: str) -> subprocess.CompletedProcess:
+    """Запускает скрипт как в CI, с не-UTF8 консолью (как на Windows-раннере)."""
+    config = tmp_path / "config.toml"
+    config.write_text(config_text, encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[1]
+
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1251"
+    env["PYTHONPATH"] = str(repo_root)
+
+    return subprocess.run(
+        [sys.executable, "-m", "utils.check_secrets", str(config)],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+    )
+
+
+def test_cli_works_with_windows_codepage(tmp_path):
+    result = _run_cli(tmp_path, '[avito]\nproxy_string = ""\n')
+
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    assert b"UnicodeEncodeError" not in result.stderr
+
+
+def test_cli_error_path_works_with_windows_codepage(tmp_path):
+    result = _run_cli(tmp_path, '[avito]\nproxy_string = "user:pass@host:1"\n')
+
+    assert result.returncode == 1
+    assert b"Traceback" not in result.stderr
+    assert b"UnicodeEncodeError" not in result.stderr
 
 
 def test_empty_secrets_pass(tmp_path):
