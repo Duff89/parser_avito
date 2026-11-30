@@ -7,6 +7,8 @@ from typing import Callable
 import requests
 from loguru import logger
 
+from hide_private_data import mask_sensitive_data
+
 RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
@@ -44,7 +46,8 @@ def send_with_retries(
                 raise
 
             logger.warning(
-                f"[notify retry] attempt {attempt}/{retries}: {e}"
+                f"[notify retry] attempt {attempt}/{retries}: "
+                f"{mask_sensitive_data(str(e))}"
             )
 
             if attempt >= retries:
@@ -56,7 +59,8 @@ def send_with_retries(
 
         except requests.RequestException as e:
             logger.warning(
-                f"[notify retry] attempt {attempt}/{retries}: {e}"
+                f"[notify retry] attempt {attempt}/{retries}: "
+                f"{mask_sensitive_data(str(e))}"
             )
 
             if attempt >= retries:

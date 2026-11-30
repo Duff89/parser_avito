@@ -7,7 +7,7 @@ from playwright_stealth import Stealth
 from typing import Optional, Dict, List
 
 from dto import Proxy, ProxySplit
-from playwright_setup import ensure_playwright_installed
+from playwright_setup import ensure_playwright_installed_async
 
 MAX_RETRIES = 3
 RETRY_DELAY = 10
@@ -76,7 +76,7 @@ class PlaywrightClient:
         return dict(pair.split("=", 1) for pair in cookie_str.split("; ") if "=" in pair)
 
     async def launch_browser(self):
-        ensure_playwright_installed("chromium")
+        await ensure_playwright_installed_async("chromium")
         stealth = Stealth()
         self.playwright_context = stealth.use_async(async_playwright())
         playwright = await self.playwright_context.__aenter__()
@@ -114,8 +114,6 @@ class PlaywrightClient:
 
         self.context = await self.browser.new_context(**context_args)
         self.page = await self.context.new_page()
-        # block images, not use now
-        # await self.page.route("**/*", lambda route, request: asyncio.create_task(self._block_images(route, request)))
         await self._stealth(self.page)
 
     async def load_page(self, url: str):
@@ -198,13 +196,6 @@ class PlaywrightClient:
             Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3] });
             Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
         """)
-
-    @staticmethod
-    async def _block_images(route, request):
-        if request.resource_type == "image":
-            await route.abort()
-        else:
-            await route.continue_()
 
 
 async def get_cookies(proxy: Proxy = None, headless: bool = True, stop_event=None) -> tuple:

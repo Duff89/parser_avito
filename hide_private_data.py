@@ -5,15 +5,31 @@ from loguru import logger
 def mask_sensitive_data(config_str: str) -> str:
     """
     Маскирует приватные данные (прокси, токены, пароли и т.п.) в строке конфига.
+    Используется и для текста исключений, чтобы секреты не попадали в логи.
     """
     masked = config_str
 
-    # Прокси: user:pass@host:port → user:***@host:port
+    # Прокси: user:pass@host:port → user:***@host:port.
+    # Пароль может содержать @, !, %, : и другие символы.
     masked = re.sub(
-        r"([\w\-]+):([\w\-]+)@([\w\.\-]+):(\d+)",
+        r"([\w\-]+):([^\s]+)@([\w\.\-]+):(\d+)",
         lambda m: f"{m.group(1)}:***@{m.group(3)}:{m.group(4)}",
         masked,
     )
+
+    # Telegram токен в любом тексте/URL: bot123456:AAH... → bot123456:***
+    masked = re.sub(r"(bot\d+:)[A-Za-z0-9_\-]+", r"\1***", masked)
+
+    # Ключ смены IP в URL: proxy_key=abc → proxy_key=***
+    masked = re.sub(
+        r"(proxy_key=)[^&\s\"']+",
+        r"\1***",
+        masked,
+        flags=re.IGNORECASE,
+    )
+
+    # Ключи spfa вида live/test с префиксом sk_
+    masked = re.sub(r"(sk_(?:live|test)_)[A-Za-z0-9_\-]+", r"\1***", masked)
 
     # Telegram токен
     masked = re.sub(

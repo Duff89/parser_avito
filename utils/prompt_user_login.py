@@ -2,10 +2,8 @@ import asyncio
 import json
 from playwright.async_api import async_playwright, Playwright
 from loguru import logger
-from playwright_setup import ensure_playwright_installed
+from playwright_setup import ensure_playwright_installed_async
 from pathlib import Path
-
-logger.add("logs/app.log", rotation="5 MB", retention="5 days", level="DEBUG")
 
 PLAYWRIGHT_STATE_FILE = "storage/own_cookies.json"
 
@@ -95,7 +93,6 @@ def should_keep_cookie(cookie_name: str) -> bool:
 
 
 async def prompt_user_login(playwright: Playwright):
-    ensure_playwright_installed("chromium")
     chromium = playwright.chromium
     launch_args = {
         "headless": False,
@@ -117,8 +114,8 @@ async def prompt_user_login(playwright: Playwright):
         browser = await chromium.launch(**launch_args)
         context = await browser.new_context(**context_args)
         page = await context.new_page()
-    except:
-        logger.error("Не удалось запустить графический браузер")
+    except Exception as e:
+        logger.error(f"Не удалось запустить графический браузер: {e}")
         return
 
     # Переходим на страницу авторизации
@@ -199,6 +196,9 @@ async def prompt_user_login(playwright: Playwright):
 
 
 async def wrapper():
+    # Проверка/установка браузера должна завершиться до старта драйвера Playwright:
+    # PLAYWRIGHT_BROWSERS_PATH, выставленный внутри ensure, иначе уже не применится.
+    await ensure_playwright_installed_async("chromium")
     async with async_playwright() as playwright:
         await prompt_user_login(playwright)
 

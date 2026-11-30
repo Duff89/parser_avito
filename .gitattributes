@@ -1,0 +1,12 @@
+# Shell-скрипты должны оставаться LF, иначе bash в Docker падает на \r
+*.sh text eol=lf
+entrypoint.sh text eol=lf
+Dockerfile text eol=lf
+Makefile text eol=lf
+
+# Остальное — как есть
+*.py text
+*.yml text
+*.yaml text
+*.toml text
+*.md text

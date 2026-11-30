@@ -2,7 +2,20 @@ import asyncio
 import threading
 import time
 import os
+import sys
+import tomllib
+from dataclasses import fields
 from pathlib import Path
+
+# Инициализация путей к SSL сертификатам для предотвращения ошибки curl (77) в PyInstaller
+try:
+    from parser.http.client import get_ca_bundle
+    ca_bundle = get_ca_bundle()
+    if isinstance(ca_bundle, str) and os.path.isfile(ca_bundle):
+        os.environ.setdefault("CURL_CA_BUNDLE", ca_bundle)
+        os.environ.setdefault("REQUESTS_CA_BUNDLE", ca_bundle)
+except Exception:
+    pass
 
 import flet as ft
 from loguru import logger
@@ -11,9 +24,9 @@ from dto import AvitoConfig
 from integrations.notifications.factory import build_notifier
 from lang import *
 from load_config import save_avito_config, load_avito_config
-from parser_cls import AvitoParse
+from parser_cls import AvitoParse, configure_logging
 from utils import prompt_user_login
-from utils.log_cleanup import clean_old_logs
+from utils.curl_cookies import CurlCookiesError, parse_curl_cookies, save_own_cookies
 from version import VERSION
 
 
@@ -41,6 +54,9 @@ def main(page: ft.Page):
             logger.error(f"Ошибка при загрузке конфига: {err}")
             return
 
+        # Файловые логи включаем с настройками из конфига, а не при импорте модуля
+        configure_logging(config)
+
         url_input.value = "\n".join(config.urls or [])
         tg_chat_id.value = "\n".join(config.tg_chat_id or [])
         tg_token.value = config.tg_token or ""
@@ -65,6 +81,7 @@ def main(page: ft.Page):
         one_file_for_link.value = config.one_file_for_link
         parse_views.value = config.parse_views
         parse_description.value = getattr(config, "parse_description", False)
+        parse_params.value = getattr(config, "parse_params", False)
         save_xlsx.value = config.save_xlsx
         use_webdriver.value = config.use_webdriver
         use_bypass_api.value = config.use_bypass_api
@@ -88,7 +105,7 @@ def main(page: ft.Page):
 
     def save_config():
         """Сохраняет настройки в TOML"""
-        config = {"avito": {
+        values = {
             "tg_token": tg_token.value or "",
             "tg_chat_id": tg_chat_id.value.splitlines() if tg_chat_id.value else [],
             "vk_token": vk_token.value or "",
@@ -98,7 +115,7 @@ def main(page: ft.Page):
             "keys_word_white_list": keys_word_white_list.value.splitlines() if keys_word_white_list.value else [],
             "keys_word_black_list": keys_word_black_list.value.splitlines() if keys_word_black_list.value else [],
             "seller_black_list": seller_black_list.value.splitlines() if seller_black_list.value else [],
-            "max_price": to_int_safe(max_price.value, 99999999),
+            "max_price": to_int_safe(max_price.value, 999999999),
             "min_price": to_int_safe(min_price.value, 0),
             "geo": geo.value or "",
             "proxy_string": proxy.value or "",
@@ -113,6 +130,7 @@ def main(page: ft.Page):
             "one_file_for_link": one_file_for_link.value,
             "parse_views": parse_views.value,
             "parse_description": parse_description.value,
+            "parse_params": parse_params.value,
             "save_xlsx": save_xlsx.value,
             "use_webdriver": use_webdriver.value,
             "use_bypass_api": use_bypass_api.value,
@@ -124,10 +142,24 @@ def main(page: ft.Page):
             "tg_only_text": tg_only_text.value,
             "retry_delay": to_int_safe(retry_delay.value, 5),
             "timeout": to_int_safe(timeout.value, 20),
-            "block_threshold": to_int_safe(block_threshold.value, 3)
-        }}
+            "block_threshold": to_int_safe(block_threshold.value, 3),
+        }
 
-        save_avito_config(config)
+        # Ключи без элемента управления в GUI (log_retention_days, log_max_files,
+        # output_dir, debug_mode) нельзя терять при каждом нажатии «Старт».
+        merged = {}
+        try:
+            with open("config.toml", "rb") as f:
+                existing = tomllib.load(f).get("avito", {})
+            known_fields = {field.name for field in fields(AvitoConfig)}
+            merged = {key: value for key, value in existing.items() if key in known_fields}
+        except FileNotFoundError:
+            pass
+        except Exception as err:
+            logger.warning(f"Не удалось прочитать текущий config.toml: {err}")
+
+        merged.update(values)
+        save_avito_config({"avito": merged})
         logger.debug("Настройки сохранены в config.toml")
 
     def close_dlg(e):
@@ -135,8 +167,12 @@ def main(page: ft.Page):
         page.update()
 
     def logger_console_init():
-        clean_old_logs("logs", max_age_days=5, max_files=10)
-        logger.add(logger_console_widget, format="{time:HH:mm:ss} - {message}")
+        logger.add(
+            logger_console_widget,
+            format="{time:HH:mm:ss} - {message}",
+            diagnose=False,
+            backtrace=False,
+        )
 
     def logger_console_widget(message):
         MAX_LOG_LINES = 500
@@ -148,7 +184,7 @@ def main(page: ft.Page):
             )
         )
 
-        # удаляем старые логи
+        # ограничиваем количество строк в консоли
         if len(console_widget.controls) > MAX_LOG_LINES:
             console_widget.controls.pop(0)
 
@@ -232,18 +268,43 @@ def main(page: ft.Page):
         page.update()
         await asyncio.sleep(2)
         on_click_use_own_cookies(None)
+        if not os.path.exists("storage/own_cookies.json"):
+            # Браузер мог не открыться — предлагаем ручной способ через curl
+            show_message("Не удалось войти в аккаунт?", CURL_COOKIES_FALLBACK_HINT)
         logger.info("update")
 
 
     def start_parser(e):
         nonlocal is_run
+
+        if is_run:
+            # Обработчик возвращается мгновенно, поэтому второй клик по «Старт»
+            # мог бы запустить ещё один воркер с тем же is_run/stop_event.
+            logger.debug("Парсер уже запущен, повторный старт проигнорирован")
+            return
+
         result_proxy = check_string()
         result_own_cookies = check_own_cookies()
         if not result_proxy or not result_own_cookies:
             return
+
+        # Взаимоисключающие режимы cookies: иначе свои cookies молча игнорируются
+        if use_bypass_api.value and use_own_account.value:
+            show_message(COOKIES_MODE_CONFLICT_TITLE, COOKIES_MODE_CONFLICT)
+            return
+        if use_bypass_api.value and not (cookies_api_key.value or "").strip():
+            show_message(COOKIES_MODE_CONFLICT_TITLE, SPFA_NEED_API_KEY)
+            return
+        if (proxy_change_ip.value or "").strip() and not (proxy.value or "").strip():
+            show_message(COOKIES_MODE_CONFLICT_TITLE, PROXY_CHANGE_WITHOUT_PROXY)
+            return
+
         logger.info("Старт")
         stop_event.clear()
-        save_config()
+        try:
+            save_config()
+        except Exception as err:
+            logger.error(f"Не удалось сохранить настройки: {err}")
         console_widget.height = 700
         start_btn.visible = False
         stop_btn.visible = True
@@ -252,38 +313,49 @@ def main(page: ft.Page):
 
         def _worker():
             nonlocal is_run
-            while is_run and not stop_event.is_set():
-                try:
-                    config = load_avito_config("config.toml")
-                    parser = AvitoParse(config, stop_event=stop_event)
-                    parser.parse()
-                except Exception as err:
-                    logger.error(f"Ошибка в процессе парсинга: {err}")
+            try:
+                parse_ok = False
+                while is_run and not stop_event.is_set():
+                    parse_ok = False
+                    try:
+                        config = load_avito_config("config.toml")
+                        parser = AvitoParse(config, stop_event=stop_event)
+                        parser.parse()
+                        parse_ok = True
+                    except Exception as err:
+                        logger.exception(f"Ошибка в процессе парсинга: {err}")
 
-                if not is_run or stop_event.is_set():
-                    break
-
-                if one_time_start.value:
-                    stop_event.set()
-                    page.window.close()
-                    break
-
-                logger.info("Пауза между повторами")
-                for _ in range(int(pause_general.value if pause_general.value else 300)):
                     if not is_run or stop_event.is_set():
                         break
-                    time.sleep(1)
 
-            is_run = False
-            logger.info("Завершено")
-            try:
-                start_btn.text = "Старт"
-                start_btn.disabled = False
-                start_btn.visible = True
-                stop_btn.visible = False
-                page.update()
-            except Exception:
-                pass
+                    # Закрываем окно только после успешного прогона: при ошибке
+                    # one_time_start не должен «съедать» повторную попытку.
+                    if one_time_start.value and parse_ok:
+                        stop_event.set()
+                        try:
+                            page.window.close()
+                        except Exception as err:
+                            logger.warning(f"Не удалось закрыть окно: {err}")
+                        break
+
+                    logger.info("Пауза между повторами")
+                    for _ in range(to_int_safe(pause_general.value, 60)):
+                        if not is_run or stop_event.is_set():
+                            break
+                        time.sleep(1)
+            finally:
+                # Сброс кнопок обязателен при любом выходе: без него ошибка в
+                # воркере навсегда оставляет «Останавливаюсь...» с disabled=True.
+                is_run = False
+                logger.info("Завершено")
+                try:
+                    start_btn.text = "Старт"
+                    start_btn.disabled = False
+                    start_btn.visible = True
+                    stop_btn.visible = False
+                    page.update()
+                except Exception:
+                    pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -513,6 +585,101 @@ def main(page: ft.Page):
         icon_size=20,
     )
 
+    def show_message(title: str, text: str) -> None:
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(title),
+            content=ft.Text(text, selectable=True),
+            actions=[
+                ft.TextButton("Понятно", on_click=lambda e: page.close(dlg)),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        page.open(dlg)
+
+    def open_curl_cookies_dialog(e=None):
+        curl_field = ft.TextField(
+            label="Команда curl",
+            hint_text="curl 'https://www.avito.ru/...' -H '...' -b 'sessid=...; auth=1; ...'",
+            multiline=True,
+            min_lines=8,
+            max_lines=12,
+            text_size=12,
+            autofocus=True,
+        )
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(CURL_COOKIES_DIALOG_TITLE),
+            content=ft.Column(
+                [
+                    ft.Text(
+                        CURL_COOKIES_WARNING,
+                        color=ft.colors.RED_400,
+                        size=12,
+                        weight=ft.FontWeight.BOLD,
+                    ),
+                    ft.Text(CURL_COOKIES_HOWTO, size=12),
+                    curl_field,
+                ],
+                tight=True,
+                spacing=10,
+                width=700,
+            ),
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+
+        def save_from_curl(e):
+            try:
+                parsed = parse_curl_cookies(curl_field.value or "")
+            except CurlCookiesError as err:
+                show_message(CURL_COOKIES_INVALID_TITLE, str(err))
+                return
+
+            try:
+                path = save_own_cookies(parsed)
+            except OSError as err:
+                show_message(
+                    CURL_COOKIES_INVALID_TITLE,
+                    CURL_COOKIES_SAVE_ERROR.format(err=err),
+                )
+                return
+
+            page.close(dlg)
+            # Раз пользователь добавил свои cookies — включаем соответствующий режим.
+            # spfa и свои cookies взаимоисключающие: иначе фабрика выберет spfa.
+            bypass_was_enabled = bool(use_bypass_api.value)
+            use_bypass_api.value = False
+            use_own_account.value = True
+            on_click_use_own_cookies(None)
+            page.update()
+            # В логи попадает только количество, значения cookies не логируются
+            logger.info(f"Cookies из curl сохранены: {len(parsed.cookies)} шт.")
+
+            message = CURL_COOKIES_SAVED.format(
+                count=len(parsed.cookies),
+                path=path,
+            )
+            if bypass_was_enabled:
+                message += "\n\nСторонний сервис cookies (spfa) отключён."
+            show_message("Cookies сохранены", message)
+
+        dlg.actions = [
+            ft.TextButton("Отмена", on_click=lambda e: page.close(dlg)),
+            ft.FilledButton(
+                "Сохранить",
+                icon=ft.icons.SAVE,
+                on_click=save_from_curl,
+            ),
+        ]
+        page.open(dlg)
+
+    curl_cookies_btn = ft.OutlinedButton(
+        text=CURL_COOKIES_BTN,
+        icon=ft.icons.KEY,
+        on_click=lambda e: open_curl_cookies_dialog(),
+        tooltip=CURL_COOKIES_HELP,
+    )
+
     geo = ft.TextField(label="Ограничение по городу", width=400, expand=True, text_size=12, height=40,
                        tooltip=GEO_HELP)
     seller_black_list = ft.TextField(
@@ -560,6 +727,8 @@ def main(page: ft.Page):
                                     tooltip=PARSE_VIEWS_HELP)
     parse_description = ft.Checkbox(label="Парсить описание полностью", value=False,
                                     tooltip="Загружает полное описание из карточки вместо краткого анонса")
+    parse_params = ft.Checkbox(label="Парсить характеристики", value=False,
+                               tooltip=PARSE_PARAMS_HELP)
     parse_phone = ft.Checkbox(label="Парсить телефоны", value=False, on_change=check_api_key_exist,
                               tooltip=PARSE_PHONE_HELP)
 
@@ -678,8 +847,20 @@ def main(page: ft.Page):
                                         ft.Text("Свой аккаунт", size=14, weight=ft.FontWeight.W_500),
                                     ]),
                                     ft.Container(
-                                        content=ft.Row(
-                                            [use_own_account, account_login_btn, account_login_btn_help_icon]),
+                                        content=ft.Column(
+                                            [
+                                                use_own_account,
+                                                ft.Row(
+                                                    [
+                                                        account_login_btn,
+                                                        account_login_btn_help_icon,
+                                                    ],
+                                                    spacing=8,
+                                                ),
+                                                curl_cookies_btn,
+                                            ],
+                                            spacing=4,
+                                        ),
                                         margin=ft.margin.only(left=25, top=5),
                                     ),
                                 ]),
@@ -712,7 +893,8 @@ def main(page: ft.Page):
                     ft.Row([one_time_start, one_file_for_link]),
                     ft.Row([parse_views,
                             parse_description,
-                            #parse_phone,
+                            parse_params,
+                            # parse_phone пока отключён: spfa не поддерживает (PARSE_PHONE_ENABLED)
                             save_xlsx]),
                 ]
             ),
@@ -755,7 +937,8 @@ def main(page: ft.Page):
     logger_console_init()
 
 
-ft.app(
-    target=main,
-    assets_dir="assets",
-)
+if __name__ == "__main__":
+    ft.app(
+        target=main,
+        assets_dir="assets",
+    )

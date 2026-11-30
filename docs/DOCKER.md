@@ -31,8 +31,12 @@ make clean    # удалить контейнер и Docker-образ
 
 ```bash
 touch database.db
+mkdir -p storage result
 docker-compose up -d
 ```
+
+`storage/` монтируется в контейнер, чтобы куки (`own_cookies.json`, `cookies_external.json`)
+не терялись при пересоздании контейнера.
 
 #### Podman / podman-compose
 
